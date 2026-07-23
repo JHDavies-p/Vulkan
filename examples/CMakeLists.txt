@@ -179,6 +179,7 @@ set(EXAMPLES
 	texturecubemaparray
 	texturemipmapgen
 	texturesparseresidency
+	timelinebenchmark
 	timelinesemaphore
 	triangle
 	trianglevulkan13
