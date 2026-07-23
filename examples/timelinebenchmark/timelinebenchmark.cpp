@@ -75,14 +75,87 @@ public:
 		uint64_t value{ 0 };
 	} timeLineSemaphore;
 
+	enum class SemaphoreMode {
+		Timeline,
+		Binary,
+	};
+
+	struct BinarySync {
+		std::array<VkSemaphore, maxConcurrentFrames> transferComplete{};
+		std::array<VkSemaphore, maxConcurrentFrames> computeComplete{};
+		std::array<VkFence, maxConcurrentFrames> frameFences{};
+	} binarySync{};
+
+	struct Offscreen {
+		VkRenderPass renderPass{ VK_NULL_HANDLE };
+		std::array<VkImage, maxConcurrentFrames> colorImages{};
+		std::array<VkDeviceMemory, maxConcurrentFrames> colorMemories{};
+		std::array<VkImageView, maxConcurrentFrames> colorViews{};
+		std::array<VkFramebuffer, maxConcurrentFrames> framebuffers{};
+	} offscreen{};
+
+	SemaphoreMode semaphoreMode{ SemaphoreMode::Timeline };
+	bool noPresentMode{ false };
+
 	std::array<uint64_t, maxConcurrentFrames> frameDoneValues{ 0, 0 };
 
 	VkPhysicalDeviceTimelineSemaphoreFeaturesKHR enabledTimelineSemaphoreFeaturesKHR{};
 	PFN_vkWaitSemaphoresKHR fpWaitSemaphoresKHR{ VK_NULL_HANDLE };
 
+	std::string modeSuffix() const
+	{
+		return semaphoreMode == SemaphoreMode::Timeline ? "_timeline" : "_binary";
+	}
+
+	void applyBenchmarkFilenameSuffix()
+	{
+		if (!benchmark.active || benchmark.filename.empty()) {
+			return;
+		}
+
+		const std::string suffix = modeSuffix();
+		if (benchmark.filename.size() >= suffix.size() && benchmark.filename.substr(benchmark.filename.size() - suffix.size()) == suffix) {
+			return;
+		}
+
+		size_t extensionPos = benchmark.filename.find_last_of('.');
+		if (extensionPos == std::string::npos || extensionPos == 0) {
+			benchmark.filename += suffix;
+		}
+		else {
+			benchmark.filename.insert(extensionPos, suffix);
+		}
+	}
+
+	void parseSemaphoreModeFromArgs()
+	{
+		for (size_t i = 0; i < args.size(); ++i) {
+			std::string arg = args[i];
+			if (arg == "--nopresent" || arg == "--offscreenbenchmark") {
+				noPresentMode = true;
+			}
+			if (arg == "--binarysemaphores" || arg == "--sync-binary") {
+				semaphoreMode = SemaphoreMode::Binary;
+			}
+			else if (arg == "--timelinesemaphores" || arg == "--sync-timeline") {
+				semaphoreMode = SemaphoreMode::Timeline;
+			}
+			else if (arg == "--sync" && (i + 1) < args.size()) {
+				std::string value = args[i + 1];
+				if (value == "binary") {
+					semaphoreMode = SemaphoreMode::Binary;
+				}
+				else if (value == "timeline") {
+					semaphoreMode = SemaphoreMode::Timeline;
+				}
+			}
+		}
+	}
+
 	VulkanExample() : VulkanExampleBase()
 	{
-		title = "Timeline semaphore benchmark (single queue)";
+		parseSemaphoreModeFromArgs();
+		title = "Semaphore benchmark (single queue)";
 		camera.type = Camera::CameraType::lookat;
 		camera.setPerspective(60.0f, (float)width / (float)height, 0.1f, 512.0f);
 		camera.setRotation(glm::vec3(-26.0f, 75.0f, 0.0f));
@@ -96,12 +169,39 @@ public:
 		enabledTimelineSemaphoreFeaturesKHR.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR;
 		enabledTimelineSemaphoreFeaturesKHR.timelineSemaphore = VK_TRUE;
 		deviceCreatepNextChain = &enabledTimelineSemaphoreFeaturesKHR;
+
+		std::cout << "Synchronization mode: " << (semaphoreMode == SemaphoreMode::Timeline ? "timeline" : "binary") << std::endl;
+		std::cout << "Present mode: " << (noPresentMode ? "offscreen/no-present" : "swapchain/present") << std::endl;
 	}
 
 	~VulkanExample()
 	{
 		if (device) {
 			vkDeviceWaitIdle(device);
+
+			for (auto& framebuffer : offscreen.framebuffers) {
+				if (framebuffer != VK_NULL_HANDLE) {
+					vkDestroyFramebuffer(device, framebuffer, nullptr);
+				}
+			}
+			for (auto& view : offscreen.colorViews) {
+				if (view != VK_NULL_HANDLE) {
+					vkDestroyImageView(device, view, nullptr);
+				}
+			}
+			for (auto& image : offscreen.colorImages) {
+				if (image != VK_NULL_HANDLE) {
+					vkDestroyImage(device, image, nullptr);
+				}
+			}
+			for (auto& memory : offscreen.colorMemories) {
+				if (memory != VK_NULL_HANDLE) {
+					vkFreeMemory(device, memory, nullptr);
+				}
+			}
+			if (offscreen.renderPass != VK_NULL_HANDLE) {
+				vkDestroyRenderPass(device, offscreen.renderPass, nullptr);
+			}
 
 			if (transfer.commandBuffers[0] != VK_NULL_HANDLE) {
 				vkFreeCommandBuffers(device, cmdPool, static_cast<uint32_t>(transfer.commandBuffers.size()), transfer.commandBuffers.data());
@@ -112,6 +212,21 @@ public:
 
 			if (timeLineSemaphore.handle != VK_NULL_HANDLE) {
 				vkDestroySemaphore(device, timeLineSemaphore.handle, nullptr);
+			}
+			for (auto& semaphore : binarySync.transferComplete) {
+				if (semaphore != VK_NULL_HANDLE) {
+					vkDestroySemaphore(device, semaphore, nullptr);
+				}
+			}
+			for (auto& semaphore : binarySync.computeComplete) {
+				if (semaphore != VK_NULL_HANDLE) {
+					vkDestroySemaphore(device, semaphore, nullptr);
+				}
+			}
+			for (auto& fence : binarySync.frameFences) {
+				if (fence != VK_NULL_HANDLE) {
+					vkDestroyFence(device, fence, nullptr);
+				}
 			}
 
 			vkDestroyPipeline(device, graphics.pipeline, nullptr);
@@ -217,6 +332,8 @@ public:
 
 	void prepareGraphics()
 	{
+		const VkRenderPass activeRenderPass = noPresentMode ? offscreen.renderPass : renderPass;
+
 		std::vector<VkDescriptorSetLayoutBinding> setLayoutBindings = {
 			vks::initializers::descriptorSetLayoutBinding(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT, 0),
 			vks::initializers::descriptorSetLayoutBinding(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT, 1),
@@ -271,7 +388,7 @@ public:
 		shaderStages[0] = loadShader(getShadersPath() + "computenbody/particle.vert.spv", VK_SHADER_STAGE_VERTEX_BIT);
 		shaderStages[1] = loadShader(getShadersPath() + "computenbody/particle.frag.spv", VK_SHADER_STAGE_FRAGMENT_BIT);
 
-		VkGraphicsPipelineCreateInfo pipelineCreateInfo = vks::initializers::pipelineCreateInfo(graphics.pipelineLayout, renderPass, 0);
+		VkGraphicsPipelineCreateInfo pipelineCreateInfo = vks::initializers::pipelineCreateInfo(graphics.pipelineLayout, activeRenderPass, 0);
 		pipelineCreateInfo.pVertexInputState = &vertexInputState;
 		pipelineCreateInfo.pInputAssemblyState = &inputAssemblyState;
 		pipelineCreateInfo.pRasterizationState = &rasterizationState;
@@ -282,7 +399,7 @@ public:
 		pipelineCreateInfo.pDynamicState = &dynamicState;
 		pipelineCreateInfo.stageCount = static_cast<uint32_t>(shaderStages.size());
 		pipelineCreateInfo.pStages = shaderStages.data();
-		pipelineCreateInfo.renderPass = renderPass;
+		pipelineCreateInfo.renderPass = activeRenderPass;
 
 		blendAttachmentState.colorWriteMask = 0xF;
 		blendAttachmentState.blendEnable = VK_TRUE;
@@ -371,27 +488,149 @@ public:
 	void prepare()
 	{
 		VulkanExampleBase::prepare();
+		applyBenchmarkFilenameSuffix();
 
-		VkSemaphoreCreateInfo semaphoreCI{};
-		semaphoreCI.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-		VkSemaphoreTypeCreateInfoKHR semaphoreTypeCI{};
-		semaphoreTypeCI.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO_KHR;
-		semaphoreTypeCI.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE_KHR;
-		semaphoreTypeCI.initialValue = timeLineSemaphore.value;
-		semaphoreCI.pNext = &semaphoreTypeCI;
-		VK_CHECK_RESULT(vkCreateSemaphore(device, &semaphoreCI, nullptr, &timeLineSemaphore.handle));
+		if (semaphoreMode == SemaphoreMode::Timeline) {
+			VkSemaphoreCreateInfo semaphoreCI{};
+			semaphoreCI.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+			VkSemaphoreTypeCreateInfoKHR semaphoreTypeCI{};
+			semaphoreTypeCI.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO_KHR;
+			semaphoreTypeCI.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE_KHR;
+			semaphoreTypeCI.initialValue = timeLineSemaphore.value;
+			semaphoreCI.pNext = &semaphoreTypeCI;
+			VK_CHECK_RESULT(vkCreateSemaphore(device, &semaphoreCI, nullptr, &timeLineSemaphore.handle));
 
-		fpWaitSemaphoresKHR = reinterpret_cast<PFN_vkWaitSemaphoresKHR>(vkGetDeviceProcAddr(device, "vkWaitSemaphoresKHR"));
-		if (fpWaitSemaphoresKHR == VK_NULL_HANDLE) {
-			vks::tools::exitFatal("vkWaitSemaphoresKHR not found", EXIT_FAILURE);
+			fpWaitSemaphoresKHR = reinterpret_cast<PFN_vkWaitSemaphoresKHR>(vkGetDeviceProcAddr(device, "vkWaitSemaphoresKHR"));
+			if (fpWaitSemaphoresKHR == VK_NULL_HANDLE) {
+				vks::tools::exitFatal("vkWaitSemaphoresKHR not found", EXIT_FAILURE);
+			}
+		}
+		else {
+			VkSemaphoreCreateInfo semaphoreCI = vks::initializers::semaphoreCreateInfo();
+			for (uint32_t i = 0; i < maxConcurrentFrames; ++i) {
+				VK_CHECK_RESULT(vkCreateSemaphore(device, &semaphoreCI, nullptr, &binarySync.transferComplete[i]));
+				VK_CHECK_RESULT(vkCreateSemaphore(device, &semaphoreCI, nullptr, &binarySync.computeComplete[i]));
+			}
+			VkFenceCreateInfo fenceCI = vks::initializers::fenceCreateInfo(VK_FENCE_CREATE_SIGNALED_BIT);
+			for (uint32_t i = 0; i < maxConcurrentFrames; ++i) {
+				VK_CHECK_RESULT(vkCreateFence(device, &fenceCI, nullptr, &binarySync.frameFences[i]));
+			}
 		}
 
 		loadAssets();
 		prepareDescriptorPool();
 		prepareStorageBuffers();
+		if (noPresentMode) {
+			prepareOffscreenResources();
+		}
 		prepareGraphics();
 		prepareCompute();
 		prepared = true;
+	}
+
+	void prepareOffscreenResources()
+	{
+		VkAttachmentDescription attachments[2]{};
+		attachments[0].format = swapChain.colorFormat;
+		attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
+		attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		attachments[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+		attachments[1].format = depthFormat;
+		attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
+		attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+		VkAttachmentReference colorReference{};
+		colorReference.attachment = 0;
+		colorReference.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+		VkAttachmentReference depthReference{};
+		depthReference.attachment = 1;
+		depthReference.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+		VkSubpassDescription subpassDescription{};
+		subpassDescription.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+		subpassDescription.colorAttachmentCount = 1;
+		subpassDescription.pColorAttachments = &colorReference;
+		subpassDescription.pDepthStencilAttachment = &depthReference;
+
+		VkSubpassDependency dependencies[2]{};
+		dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+		dependencies[0].dstSubpass = 0;
+		dependencies[0].srcStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+		dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		dependencies[0].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+		dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+
+		dependencies[1].srcSubpass = 0;
+		dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+		dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		dependencies[1].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+		dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		dependencies[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+		dependencies[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+
+		VkRenderPassCreateInfo renderPassCI{};
+		renderPassCI.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+		renderPassCI.attachmentCount = 2;
+		renderPassCI.pAttachments = attachments;
+		renderPassCI.subpassCount = 1;
+		renderPassCI.pSubpasses = &subpassDescription;
+		renderPassCI.dependencyCount = 2;
+		renderPassCI.pDependencies = dependencies;
+		VK_CHECK_RESULT(vkCreateRenderPass(device, &renderPassCI, nullptr, &offscreen.renderPass));
+
+		for (uint32_t i = 0; i < maxConcurrentFrames; ++i) {
+			VkImageCreateInfo imageCI = vks::initializers::imageCreateInfo();
+			imageCI.imageType = VK_IMAGE_TYPE_2D;
+			imageCI.format = swapChain.colorFormat;
+			imageCI.extent = { width, height, 1 };
+			imageCI.mipLevels = 1;
+			imageCI.arrayLayers = 1;
+			imageCI.samples = VK_SAMPLE_COUNT_1_BIT;
+			imageCI.tiling = VK_IMAGE_TILING_OPTIMAL;
+			imageCI.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+			imageCI.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			VK_CHECK_RESULT(vkCreateImage(device, &imageCI, nullptr, &offscreen.colorImages[i]));
+
+			VkMemoryRequirements memReqs;
+			vkGetImageMemoryRequirements(device, offscreen.colorImages[i], &memReqs);
+			VkMemoryAllocateInfo memAllocInfo = vks::initializers::memoryAllocateInfo();
+			memAllocInfo.allocationSize = memReqs.size;
+			memAllocInfo.memoryTypeIndex = vulkanDevice->getMemoryType(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+			VK_CHECK_RESULT(vkAllocateMemory(device, &memAllocInfo, nullptr, &offscreen.colorMemories[i]));
+			VK_CHECK_RESULT(vkBindImageMemory(device, offscreen.colorImages[i], offscreen.colorMemories[i], 0));
+
+			VkImageViewCreateInfo colorViewCI = vks::initializers::imageViewCreateInfo();
+			colorViewCI.viewType = VK_IMAGE_VIEW_TYPE_2D;
+			colorViewCI.format = swapChain.colorFormat;
+			colorViewCI.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			colorViewCI.image = offscreen.colorImages[i];
+			VK_CHECK_RESULT(vkCreateImageView(device, &colorViewCI, nullptr, &offscreen.colorViews[i]));
+
+			std::array<VkImageView, 2> attachmentsViews = {
+				offscreen.colorViews[i],
+				depthStencil.view
+			};
+			VkFramebufferCreateInfo framebufferCI = vks::initializers::framebufferCreateInfo();
+			framebufferCI.renderPass = offscreen.renderPass;
+			framebufferCI.attachmentCount = static_cast<uint32_t>(attachmentsViews.size());
+			framebufferCI.pAttachments = attachmentsViews.data();
+			framebufferCI.width = width;
+			framebufferCI.height = height;
+			framebufferCI.layers = 1;
+			VK_CHECK_RESULT(vkCreateFramebuffer(device, &framebufferCI, nullptr, &offscreen.framebuffers[i]));
+		}
 	}
 
 	void buildTransferCommandBuffer()
@@ -450,14 +689,14 @@ public:
 		clearValues[1].depthStencil = { 1.0f, 0 };
 
 		VkRenderPassBeginInfo renderPassBeginInfo = vks::initializers::renderPassBeginInfo();
-		renderPassBeginInfo.renderPass = renderPass;
+		renderPassBeginInfo.renderPass = noPresentMode ? offscreen.renderPass : renderPass;
 		renderPassBeginInfo.renderArea.offset.x = 0;
 		renderPassBeginInfo.renderArea.offset.y = 0;
 		renderPassBeginInfo.renderArea.extent.width = width;
 		renderPassBeginInfo.renderArea.extent.height = height;
 		renderPassBeginInfo.clearValueCount = 2;
 		renderPassBeginInfo.pClearValues = clearValues;
-		renderPassBeginInfo.framebuffer = frameBuffers[currentImageIndex];
+		renderPassBeginInfo.framebuffer = noPresentMode ? offscreen.framebuffers[currentBuffer] : frameBuffers[currentImageIndex];
 
 		VK_CHECK_RESULT(vkBeginCommandBuffer(cmdBuffer, &cmdBufInfo));
 
@@ -478,14 +717,8 @@ public:
 		VK_CHECK_RESULT(vkEndCommandBuffer(cmdBuffer));
 	}
 
-	virtual void render()
+	void renderTimelineSemaphores()
 	{
-		if (!prepared) {
-			return;
-		}
-
-		VulkanExampleBase::prepareFrame(false);
-
 		const uint64_t requiredValue = frameDoneValues[currentBuffer];
 		if (requiredValue > 0) {
 			VkSemaphoreWaitInfo waitInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
@@ -494,13 +727,6 @@ public:
 			waitInfo.pValues = &requiredValue;
 			fpWaitSemaphoresKHR(device, &waitInfo, UINT64_MAX);
 		}
-
-		updateTransferBuffer();
-		updateComputeUniformBuffers();
-		updateGraphicsUniformBuffers();
-		buildTransferCommandBuffer();
-		buildComputeCommandBuffer();
-		buildGraphicsCommandBuffer();
 
 		const uint64_t transferDone = timeLineSemaphore.value + 1;
 		const uint64_t computeDone = timeLineSemaphore.value + 2;
@@ -566,27 +792,107 @@ public:
 			graphicsDone,
 			0
 		};
+		uint32_t waitCount = noPresentMode ? 1 : 2;
+		uint32_t signalCount = noPresentMode ? 1 : 2;
 		VkTimelineSemaphoreSubmitInfoKHR graphicsTimelineInfo{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR };
-		graphicsTimelineInfo.waitSemaphoreValueCount = 2;
+		graphicsTimelineInfo.waitSemaphoreValueCount = waitCount;
 		graphicsTimelineInfo.pWaitSemaphoreValues = graphicsWaitValues;
-		graphicsTimelineInfo.signalSemaphoreValueCount = 2;
+		graphicsTimelineInfo.signalSemaphoreValueCount = signalCount;
 		graphicsTimelineInfo.pSignalSemaphoreValues = graphicsSignalValues;
 
 		VkSubmitInfo graphicsSubmitInfo = vks::initializers::submitInfo();
 		graphicsSubmitInfo.pNext = &graphicsTimelineInfo;
 		graphicsSubmitInfo.commandBufferCount = 1;
 		graphicsSubmitInfo.pCommandBuffers = &drawCmdBuffers[currentBuffer];
-		graphicsSubmitInfo.waitSemaphoreCount = 2;
+		graphicsSubmitInfo.waitSemaphoreCount = waitCount;
 		graphicsSubmitInfo.pWaitSemaphores = graphicsWaitSemaphores;
 		graphicsSubmitInfo.pWaitDstStageMask = graphicsWaitStages;
-		graphicsSubmitInfo.signalSemaphoreCount = 2;
+		graphicsSubmitInfo.signalSemaphoreCount = signalCount;
 		graphicsSubmitInfo.pSignalSemaphores = graphicsSignalSemaphores;
 		VK_CHECK_RESULT(vkQueueSubmit(queue, 1, &graphicsSubmitInfo, VK_NULL_HANDLE));
 
 		frameDoneValues[currentBuffer] = graphicsDone;
 		timeLineSemaphore.value = graphicsDone;
+	}
 
-		VulkanExampleBase::submitFrame(true);
+	void renderBinarySemaphores()
+	{
+		VK_CHECK_RESULT(vkWaitForFences(device, 1, &binarySync.frameFences[currentBuffer], VK_TRUE, UINT64_MAX));
+		VK_CHECK_RESULT(vkResetFences(device, 1, &binarySync.frameFences[currentBuffer]));
+
+		VkSubmitInfo transferSubmitInfo = vks::initializers::submitInfo();
+		transferSubmitInfo.commandBufferCount = 1;
+		transferSubmitInfo.pCommandBuffers = &transfer.commandBuffers[currentBuffer];
+		transferSubmitInfo.signalSemaphoreCount = 1;
+		transferSubmitInfo.pSignalSemaphores = &binarySync.transferComplete[currentBuffer];
+		VK_CHECK_RESULT(vkQueueSubmit(queue, 1, &transferSubmitInfo, VK_NULL_HANDLE));
+
+		VkPipelineStageFlags computeWaitStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+		VkSubmitInfo computeSubmitInfo = vks::initializers::submitInfo();
+		computeSubmitInfo.commandBufferCount = 1;
+		computeSubmitInfo.pCommandBuffers = &compute.commandBuffers[currentBuffer];
+		computeSubmitInfo.waitSemaphoreCount = 1;
+		computeSubmitInfo.pWaitSemaphores = &binarySync.transferComplete[currentBuffer];
+		computeSubmitInfo.pWaitDstStageMask = &computeWaitStage;
+		computeSubmitInfo.signalSemaphoreCount = 1;
+		computeSubmitInfo.pSignalSemaphores = &binarySync.computeComplete[currentBuffer];
+		VK_CHECK_RESULT(vkQueueSubmit(queue, 1, &computeSubmitInfo, VK_NULL_HANDLE));
+
+		VkPipelineStageFlags graphicsWaitStages[2] = {
+			VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+		};
+		VkSemaphore graphicsWaitSemaphores[2] = {
+			binarySync.computeComplete[currentBuffer],
+			presentCompleteSemaphores[currentBuffer]
+		};
+		VkSemaphore graphicsSignalSemaphores[1] = {
+			renderCompleteSemaphores[currentImageIndex]
+		};
+		uint32_t waitCount = noPresentMode ? 1 : 2;
+		uint32_t signalCount = noPresentMode ? 0 : 1;
+
+		VkSubmitInfo graphicsSubmitInfo = vks::initializers::submitInfo();
+		graphicsSubmitInfo.commandBufferCount = 1;
+		graphicsSubmitInfo.pCommandBuffers = &drawCmdBuffers[currentBuffer];
+		graphicsSubmitInfo.waitSemaphoreCount = waitCount;
+		graphicsSubmitInfo.pWaitSemaphores = graphicsWaitSemaphores;
+		graphicsSubmitInfo.pWaitDstStageMask = graphicsWaitStages;
+		graphicsSubmitInfo.signalSemaphoreCount = signalCount;
+		graphicsSubmitInfo.pSignalSemaphores = graphicsSignalSemaphores;
+		VK_CHECK_RESULT(vkQueueSubmit(queue, 1, &graphicsSubmitInfo, binarySync.frameFences[currentBuffer]));
+	}
+
+	virtual void render()
+	{
+		if (!prepared) {
+			return;
+		}
+
+		if (!noPresentMode) {
+			VulkanExampleBase::prepareFrame(false);
+		}
+
+		updateTransferBuffer();
+		updateComputeUniformBuffers();
+		updateGraphicsUniformBuffers();
+		buildTransferCommandBuffer();
+		buildComputeCommandBuffer();
+		buildGraphicsCommandBuffer();
+
+		if (semaphoreMode == SemaphoreMode::Timeline) {
+			renderTimelineSemaphores();
+		}
+		else {
+			renderBinarySemaphores();
+		}
+
+		if (!noPresentMode) {
+			VulkanExampleBase::submitFrame(true);
+		}
+		else {
+			currentBuffer = (currentBuffer + 1) % maxConcurrentFrames;
+		}
 	}
 };
 
